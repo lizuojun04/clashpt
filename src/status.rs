@@ -1,17 +1,17 @@
-use crate::{api::Endpoint, service::ProfileInfo, settings::Settings};
+use crate::{api::Endpoint, config::Usage, service::ProfileInfo, settings::Settings};
 use anyhow::Result;
 use crossterm::style::Stylize;
 use ratatui::text::Line;
 use std::{io::{self, IsTerminal, Write}, path::Path};
 
-pub(crate) fn print(endpoint: Option<Endpoint>, running: bool, json: bool, config: Option<&Path>) -> Result<()> {
+pub(crate) fn print(endpoint: Option<Endpoint>, running: bool, usage: Option<Option<Usage>>, json: bool, config: Option<&Path>) -> Result<()> {
     let mixed_address = endpoint.as_ref().map(|e| format!("127.0.0.1:{}", e.mixed_port));
     let proxy = mixed_address.as_ref().map(|address| format!("http://{address}"));
     let controller = endpoint.map(|e| format!("unix://{}", e.socket.display()));
     let stdout = io::stdout();
     let mut output = stdout.lock();
     if json {
-        writeln!(output, "{}", serde_json::json!({ "running": running, "proxy": proxy, "controller": controller }))?;
+        writeln!(output, "{}", serde_json::json!({ "running": running, "proxy": proxy, "controller": controller, "usage": usage.flatten() }))?;
         return Ok(());
     }
 
@@ -22,6 +22,7 @@ pub(crate) fn print(endpoint: Option<Endpoint>, running: bool, json: bool, confi
         ("HTTP proxy", proxy),
         ("SOCKS5 proxy", socks),
         ("Control API", controller),
+        ("Usage (last sync)", usage.map(usage_line)),
     ];
     let label_width = addresses.iter().filter(|(_, address)| address.is_some())
         .map(|(label, _)| label.len()).max().unwrap_or(0);
@@ -59,6 +60,19 @@ pub(crate) fn print_profiles(profiles: &[ProfileInfo]) -> Result<()> {
     write_box(&mut output, lines)
 }
 
+pub(crate) fn usage_line(usage: Option<Usage>) -> String {
+    let Some(usage) = usage else { return "unavailable".into() };
+    let used = usage.used_bytes as f64 / 1_073_741_824.0;
+    if usage.total_bytes == 0 {
+        return format!("{used:.2} GiB / quota unspecified");
+    }
+    let total = usage.total_bytes as f64 / 1_073_741_824.0;
+    let ratio = used / total;
+    let filled = (ratio.min(1.0) * 10.0).floor() as usize;
+    format!("[{}{}] {used:.2} / {total:.2} GiB ({:.1}%)",
+        "█".repeat(filled), "░".repeat(10 - filled), ratio * 100.0)
+}
+
 pub(crate) fn profile_rows(profiles: &[ProfileInfo], symbol: &str) -> Vec<(bool, String, String)> {
     let prefix = if symbol.is_empty() { String::new() } else { format!("{symbol} ") };
     let indent = " ".repeat(Line::raw(prefix.as_str()).width());
@@ -66,7 +80,10 @@ pub(crate) fn profile_rows(profiles: &[ProfileInfo], symbol: &str) -> Vec<(bool,
     let type_width = profiles.iter().map(|profile| profile.source.len()).max().unwrap_or(0);
     profiles.iter().map(|profile| {
         let name_padding = " ".repeat(name_width - Line::raw(profile.name.as_str()).width());
-        let row = format!("{}{name_padding}  {:<type_width$}  {}", profile.name, profile.source, profile.mixed_port);
+        let mut row = format!("{}{name_padding}  {:<type_width$}  {}", profile.name, profile.source, profile.mixed_port);
+        if profile.source == "subscription" {
+            row.push_str(&format!("  {}", usage_line(profile.usage)));
+        }
         let marker = if profile.active { prefix.clone() } else { indent.clone() };
         (profile.active, marker, row)
     }).collect()

@@ -17,7 +17,7 @@ const COMMON: &[Shortcut] = &[
 
 fn page_keys(page: Page) -> &'static [Shortcut] {
     match page {
-        Page::Overview => &[],
+        Page::Overview => &[("u", "Refresh subscription usage")],
         Page::Proxies => &[
             ("Tab / ← → / h l", "Switch between groups and nodes"),
             ("↑ ↓ / k j", "Move selection"),

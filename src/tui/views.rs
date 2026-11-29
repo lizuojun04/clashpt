@@ -94,6 +94,19 @@ fn overview(frame: &mut Frame<'_>, area: Rect, view: &Overview, theme: &Theme) {
     }
     frame.render_widget(Paragraph::new(details).block(panel(theme, " Traffic summary ", true)), info);
 
+    let graph = if let Some(usage) = view.usage {
+        let summary = status::usage_line(usage);
+        let width = usize::from(graph.width.saturating_sub(2)).max(1);
+        let rows = Line::raw(&summary).width().div_ceil(width);
+        let [quota, traffic] = Layout::vertical([
+            Constraint::Length(rows as u16 + 2), Constraint::Fill(1),
+        ]).areas(graph);
+        frame.render_widget(Paragraph::new(summary).style(theme.accent())
+            .wrap(Wrap { trim: true }).block(panel(theme, " Usage · last sync ", false)), quota);
+        traffic
+    } else {
+        graph
+    };
     let title = if graph.width >= 57 { " Live traffic · last 60 samples " } else { " Live traffic " };
     let block = panel(theme, title, false);
     let inner = block.inner(graph);

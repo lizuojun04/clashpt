@@ -207,13 +207,14 @@ fn run(cli: Cli) -> Result<()> {
         Command::Proxy(Proxy::Off(_)) => unreachable!(),
         Command::Status { json, config } => match &service {
             Some(service) => {
-                let (endpoint, running) = service.status()?;
-                status::print(endpoint, running, json, config.as_deref())?;
+                let (profile, running) = service.status()?;
+                let usage = profile.as_ref().and_then(|p| p.subscription_usage());
+                status::print(profile.map(|p| p.endpoint), running, usage, json, config.as_deref())?;
             }
             None => {
                 let endpoint = system::endpoint()?;
                 let running = Client::new(endpoint.clone())?.ready();
-                status::print(Some(endpoint), running, json, config.as_deref())?;
+                status::print(Some(endpoint), running, None, json, config.as_deref())?;
             }
         },
         Command::Profile(profile) => {

@@ -3,7 +3,7 @@ pub(crate) mod theme;
 mod views;
 
 use crate::api::{Client, Connections, Endpoint, LogEntry, Proxies, Providers, Rule, Target};
-use crate::{service::{ProfileInfo, Service}, settings::Settings};
+use crate::{config::Usage, service::{ProfileInfo, Service}, settings::Settings};
 use anyhow::{Context, Result, anyhow};
 use crossterm::{
     event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
@@ -186,6 +186,7 @@ struct Rate { up: u64, down: u64 }
 
 #[derive(Default)]
 struct Overview {
+    usage: Option<Option<Usage>>,
     version: String,
     snapshot: Connections,
     last: Option<Instant>,
@@ -242,18 +243,20 @@ impl Backend {
         Self::System(Arc::new(client))
     }
 
-    fn client(&self) -> Result<Arc<Client>> {
+    fn client(&self) -> Result<(Arc<Client>, Option<Option<Usage>>)> {
         match self {
-            Self::System(client) => Ok(Arc::clone(client)),
+            Self::System(client) => Ok((Arc::clone(client), None)),
             Self::User { service, client } => {
-                let endpoint = service.profile()?.context("Import a configuration with clashpt profile import")?.endpoint;
+                let profile = service.profile()?.context("Import a configuration with clashpt profile import")?;
+                let usage = profile.subscription_usage();
+                let endpoint = profile.endpoint;
                 let mut stored = client.lock().map_err(|_| anyhow!("Mihomo client lock is unavailable"))?;
                 if let Some((current, client)) = &*stored && current == &endpoint {
-                    return Ok(Arc::clone(client));
+                    return Ok((Arc::clone(client), usage));
                 }
                 let client = Arc::new(Client::new(endpoint.clone())?);
                 *stored = Some((endpoint, Arc::clone(&client)));
-                Ok(client)
+                Ok((client, usage))
             }
         }
     }
@@ -269,12 +272,14 @@ impl Backend {
 enum Action {
     Refresh,
     ManualRefresh,
+    RefreshUsage,
     SelectNode(String, String),
     UseProfile(String),
     DeleteProfile(String),
 }
 
 enum Data {
+    Usage,
     Overview(Connections, Option<String>),
     Proxies(Catalog),
     Rules(Vec<Rule>),
@@ -289,6 +294,7 @@ struct ProfileChange {
 }
 
 struct Reply {
+    usage: Option<Option<Usage>>,
     data: Result<Data>,
     switched: bool,
     refreshed: bool,
@@ -300,6 +306,7 @@ fn request(backend: &Arc<Backend>, page: Page, action: Action, version: bool) ->
     thread::spawn(move || {
         let switched = matches!(action, Action::SelectNode(..));
         let refreshed = matches!(action, Action::ManualRefresh);
+        let mut usage = None;
         let data = (|| {
             if page == Page::Profiles {
                 let service = backend.service()?;
@@ -319,7 +326,14 @@ fn request(backend: &Arc<Backend>, page: Page, action: Action, version: bool) ->
                 return Ok(Data::Profiles(service.list_profiles()?, changed));
             }
 
-            let client = backend.client()?;
+            let (client, profile_usage) = backend.client()?;
+            usage = profile_usage;
+            if matches!(action, Action::RefreshUsage) {
+                if usage.is_some() {
+                    usage = backend.service()?.refresh_usage()?;
+                }
+                return Ok(Data::Usage);
+            }
             if let Action::SelectNode(group, node) = action {
                 client.select(&group, &node)?;
             }
@@ -336,7 +350,7 @@ fn request(backend: &Arc<Backend>, page: Page, action: Action, version: bool) ->
                 Page::Profiles => unreachable!(),
             })
         })();
-        let _ = send.send(Reply { data, switched, refreshed });
+        let _ = send.send(Reply { data, switched, refreshed, usage });
     });
     receive
 }
@@ -374,6 +388,7 @@ fn run_app(terminal: &mut DefaultTerminal, backend: Arc<Backend>, settings: &Set
     let mut due: [Option<Instant>; Page::COUNT] = Default::default();
     due[app.page.index()] = Some(Instant::now());
     let mut redraw = true;
+    let mut refreshing_usage = false;
     let mut changing_profiles = false;
     let mut quit_after_profile_change = false;
     loop {
@@ -384,15 +399,17 @@ fn run_app(terminal: &mut DefaultTerminal, backend: Arc<Backend>, settings: &Set
                     Ok(reply) => reply,
                     Err(mpsc::TryRecvError::Empty) => continue,
                     Err(mpsc::TryRecvError::Disconnected) => Reply {
-                        data: Err(anyhow!("Mihomo request ended unexpectedly")), switched: false, refreshed: false,
+                        usage: None, data: Err(anyhow!("Mihomo request ended unexpectedly")), switched: false, refreshed: false,
                     },
                 };
                 pending[index] = None;
+                if page == Page::Overview { refreshing_usage = false; }
                 if page == Page::Profiles && changing_profiles {
                     changing_profiles = false;
                     if quit_after_profile_change { return Ok(()); }
                     if matches!(&reply.data, Ok(Data::Profiles(_, Some(change))) if change.active_changed) {
                         pending = Default::default();
+                        refreshing_usage = false;
                         due = Default::default();
                         app.reset_runtime();
                         if app.page != Page::Profiles {
@@ -487,10 +504,16 @@ fn run_app(terminal: &mut DefaultTerminal, backend: Arc<Backend>, settings: &Set
                         app.follow_logs = true;
                         app.log_cursor.select(app.logs.len().checked_sub(1));
                     }
-                    KeyCode::Char('r') if pending[index].is_none() && !changing_profiles => {
+                    KeyCode::Char('r') if !changing_profiles && pending[index].is_none() => {
                         pending[index] = Some(request(&backend, page, Action::ManualRefresh, app.overview.version.is_empty()));
                         due[index] = None;
                         app.messages[index] = "Refreshing…".into();
+                    }
+                    KeyCode::Char('u') if page == Page::Overview && !changing_profiles && !refreshing_usage => {
+                        refreshing_usage = true;
+                        pending[index] = Some(request(&backend, page, Action::RefreshUsage, false));
+                        due[index] = None;
+                        app.messages[index] = "Refreshing subscription usage…".into();
                     }
                     KeyCode::Char('t') if page == Page::Proxies && !changing_profiles => {
                         let targets = app.catalog.nodes.keys().filter(|key| app.catalog.testable(key)).cloned().collect();
@@ -604,6 +627,7 @@ impl App {
 
     fn receive(&mut self, page: Page, reply: Reply) {
         let index = page.index();
+        if page == Page::Overview { self.overview.usage = reply.usage; }
         let data = match reply.data {
             Ok(data) => data,
             Err(error) => {
@@ -621,6 +645,13 @@ impl App {
         };
         let mut message = Notice { text: text.into(), kind };
         match data {
+            Data::Usage => {
+                message = match reply.usage {
+                    Some(Some(_)) => Notice { text: "Subscription usage refreshed".into(), kind: NoticeKind::Success },
+                    Some(None) => Notice::warning("Subscription provider did not report usage"),
+                    None => Notice::warning("Usage requires a URL subscription profile"),
+                };
+            }
             Data::Overview(snapshot, version) => self.overview.receive(snapshot, version),
             Data::Proxies(catalog) => {
                 let old_group = self.current_group().map(|group| group.name.clone());
@@ -711,7 +742,7 @@ impl App {
             return;
         }
         let client = match backend.client() {
-            Ok(client) => client,
+            Ok((client, _)) => client,
             Err(error) => {
                 self.messages[Page::Proxies.index()] = Notice::warning(error.to_string());
                 return;

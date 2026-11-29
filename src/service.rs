@@ -23,6 +23,15 @@ pub struct Profile {
     core: Option<String>,
 }
 
+impl Profile {
+    pub fn subscription_usage(&self) -> Option<Option<config::Usage>> {
+        match self.source {
+            Source::Subscription { usage, .. } => Some(usage),
+            Source::File { .. } => None,
+        }
+    }
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 enum Source {
     File {
@@ -30,7 +39,7 @@ enum Source {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         path: Option<PathBuf>,
     },
-    Subscription { url: String },
+    Subscription { url: String, #[serde(default)] usage: Option<config::Usage> },
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -69,6 +78,7 @@ pub struct ProfileInfo {
     pub source: &'static str,
     pub active: bool,
     pub mixed_port: u16,
+    pub usage: Option<config::Usage>,
 }
 
 pub struct DeletedProfile {
@@ -185,11 +195,11 @@ impl Service {
         let Profiles { active, profiles } = self.profiles()?;
         Ok(profiles.into_iter().map(|(name, profile)| {
             let selected = active.as_ref() == Some(&name);
-            let source = match profile.source {
-                Source::File { .. } => "file",
-                Source::Subscription { .. } => "subscription",
+            let (source, usage) = match profile.source {
+                Source::File { .. } => ("file", None),
+                Source::Subscription { usage, .. } => ("subscription", usage),
             };
-            ProfileInfo { name, source, active: selected, mixed_port: profile.endpoint.mixed_port }
+            ProfileInfo { name, source, usage, active: selected, mixed_port: profile.endpoint.mixed_port }
         }).collect())
     }
 
@@ -239,20 +249,39 @@ impl Service {
         let _lock = self.lock()?;
         let profiles = self.profiles()?;
         let url = url.trim().to_owned();
-        let raw = config::download(&url)?;
-        self.save(profiles, name, &raw, Source::Subscription { url })
+        let (raw, usage) = config::download(&url)?;
+        self.save(profiles, name, &raw, Source::Subscription { url, usage })
+    }
+
+    pub fn refresh_usage(&self) -> Result<Option<Option<config::Usage>>> {
+        let Some(profile) = self.profile()? else { return Ok(None) };
+        let Source::Subscription { url, .. } = profile.source else { return Ok(None) };
+        let latest = config::fetch_usage(&url)?;
+
+        let _lock = self.lock()?;
+        let mut profiles = self.profiles()?;
+        let active = profiles.active.as_ref().and_then(|name| profiles.profiles.get_mut(name));
+        let Some(active) = active else { return Ok(None) };
+        if active.generation != profile.generation {
+            return Ok(active.subscription_usage());
+        }
+        if let Source::Subscription { usage, .. } = &mut active.source {
+            *usage = latest;
+            config::write_json(&self.profile_path(), &profiles)?;
+        }
+        Ok(Some(latest))
     }
 
     pub fn update(&self, name: Option<&str>) -> Result<String> {
         let _lock = self.lock()?;
         let profiles = self.profiles()?;
         let name = profiles.name(name)?;
-        let Source::Subscription { url } = &profiles.get(&name)?.source else {
+        let Source::Subscription { url, .. } = &profiles.get(&name)?.source else {
             bail!("profile {name:?} was imported from a local file");
         };
         let url = url.clone();
-        let raw = config::download(&url)?;
-        self.save(profiles, Some(&name), &raw, Source::Subscription { url })
+        let (raw, usage) = config::download(&url)?;
+        self.save(profiles, Some(&name), &raw, Source::Subscription { url, usage })
     }
 
     pub fn export(&self, name: Option<&str>) -> Result<Vec<u8>> {
@@ -305,7 +334,7 @@ impl Service {
         }
 
         let same_source = |profile: &Profile| match (&profile.source, source) {
-            (Source::Subscription { url: old }, Source::Subscription { url: new }) => old == new,
+            (Source::Subscription { url: old, .. }, Source::Subscription { url: new, .. }) => old == new,
             (Source::File { path: Some(old), .. }, Source::File { path: Some(new), .. }) => old == new,
             (Source::File { base: old, path: None }, Source::File { base: new, .. }) if old == new => {
                 config::local(&self.dir.join(&profile.generation).join("source.yaml"))
@@ -444,12 +473,12 @@ impl Service {
         process.open()
     }
 
-    pub fn status(&self) -> Result<(Option<Endpoint>, bool)> {
+    pub fn status(&self) -> Result<(Option<Profile>, bool)> {
         let _lock = self.lock()?;
-        let endpoint = self.profile()?.map(|profile| profile.endpoint);
-        let running = self.running_process()?.is_some() && endpoint.as_ref()
-            .is_some_and(|e| Client::new(e.clone()).is_ok_and(|client| client.ready()));
-        Ok((endpoint, running))
+        let profile = self.profile()?;
+        let running = self.running_process()?.is_some() && profile.as_ref()
+            .is_some_and(|p| Client::new(p.endpoint.clone()).is_ok_and(|client| client.ready()));
+        Ok((profile, running))
     }
 
     pub fn start(&self) -> Result<()> {

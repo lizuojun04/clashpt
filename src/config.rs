@@ -1,6 +1,6 @@
 use crate::api::Endpoint;
 use anyhow::{Context, Result, bail, ensure};
-use serde::{Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_yaml::{Mapping, Value};
 use std::{
     fs::{self, File},
@@ -45,7 +45,32 @@ pub fn local(path: &Path) -> Result<Vec<u8>> {
     read_config(File::open(path).with_context(|| format!("open {}", path.display()))?)
 }
 
-pub fn download(raw_url: &str) -> Result<Vec<u8>> {
+#[derive(Clone, Copy, Deserialize, Serialize)]
+pub struct Usage {
+    pub used_bytes: u64,
+    pub total_bytes: u64,
+}
+
+impl Usage {
+    fn from_header(header: &str) -> Option<Self> {
+        let mut upload = None;
+        let mut download = None;
+        let mut total = None;
+        for field in header.split(';') {
+            let Some((key, value)) = field.split_once('=') else { continue };
+            let slot = match key.trim().to_ascii_lowercase().as_str() {
+                "upload" => &mut upload,
+                "download" => &mut download,
+                "total" => &mut total,
+                _ => continue,
+            };
+            *slot = Some(value.trim().parse::<u64>().ok()?);
+        }
+        Some(Self { used_bytes: upload?.checked_add(download?)?, total_bytes: total? })
+    }
+}
+
+fn subscription_response(raw_url: &str) -> Result<(reqwest::blocking::Response, Option<Usage>)> {
     let url = url::Url::parse(raw_url).map_err(|_| anyhow::anyhow!("invalid subscription URL"))?;
     ensure!(matches!(url.scheme(), "https" | "http"), "subscription requires an HTTP or HTTPS URL");
     let agent = reqwest::blocking::Client::builder().timeout(Duration::from_secs(30)).build()?;
@@ -54,7 +79,18 @@ pub fn download(raw_url: &str) -> Result<Vec<u8>> {
         .send()
         .map_err(|error| error.without_url()).context("subscription request failed")?;
     ensure!(response.status().is_success(), "subscription server returned HTTP {}", response.status());
-    read_config(response).context("read subscription response")
+    let usage = response.headers().get("subscription-userinfo")
+        .and_then(|v| v.to_str().ok()).and_then(Usage::from_header);
+    Ok((response, usage))
+}
+
+pub fn fetch_usage(raw_url: &str) -> Result<Option<Usage>> {
+    Ok(subscription_response(raw_url)?.1)
+}
+
+pub fn download(raw_url: &str) -> Result<(Vec<u8>, Option<Usage>)> {
+    let (response, usage) = subscription_response(raw_url)?;
+    Ok((read_config(response).context("read subscription response")?, usage))
 }
 
 pub fn secret() -> Result<String> {
