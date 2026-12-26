@@ -1,7 +1,7 @@
 use crate::status;
 use anyhow::Result;
 use clap::Args;
-use std::io::{self, Write};
+use std::{ffi::OsString, io::{self, Write}, os::unix::process::CommandExt, process::Command};
 
 const VARIABLES: &str = "HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy";
 
@@ -14,14 +14,25 @@ pub(crate) struct Output {
     applied: bool,
 }
 
-pub(crate) fn print(endpoint: Option<crate::api::Endpoint>, options: &Output) -> Result<()> {
+fn variables(port: u16) -> impl Iterator<Item = (&'static str, String)> {
+    VARIABLES.split_whitespace().map(move |name| {
+        let scheme = if name.eq_ignore_ascii_case("all_proxy") { "socks5h" } else { "http" };
+        (name, format!("{scheme}://127.0.0.1:{port}"))
+    })
+}
+
+pub(crate) fn run(port: u16, command: &[OsString]) -> Result<()> {
+    let error = Command::new(&command[0]).args(&command[1..]).envs(variables(port))
+        .env_remove("CLASHPT_PROXY_PROFILE").exec();
+    Err(error.into())
+}
+
+pub(crate) fn print(endpoint: Option<crate::api::Endpoint>, name: Option<&str>, options: &Output) -> Result<()> {
     let stdout = io::stdout();
     let mut output = stdout.lock();
     let enabled = endpoint.is_some();
     let lines = if let Some(endpoint) = endpoint {
         let port = endpoint.mixed_port;
-        let http = format!("http://127.0.0.1:{port}");
-        let socks = format!("socks5h://127.0.0.1:{port}");
         if options.applied {
             vec![
                 "Proxy environment enabled".into(),
@@ -29,14 +40,7 @@ pub(crate) fn print(endpoint: Option<crate::api::Endpoint>, options: &Output) ->
                 format!("SOCKS5 proxy: 127.0.0.1:{port}"),
             ]
         } else {
-            [
-                ("HTTP_PROXY", &http),
-                ("HTTPS_PROXY", &http),
-                ("ALL_PROXY", &socks),
-                ("http_proxy", &http),
-                ("https_proxy", &http),
-                ("all_proxy", &socks),
-            ].into_iter().map(|(name, address)| format!("export {name}='{address}'")).collect()
+            variables(port).map(|(name, address)| format!("export {name}='{address}'")).collect()
         }
     } else if options.applied {
         vec!["Proxy environment cleared".into()]
@@ -45,6 +49,12 @@ pub(crate) fn print(endpoint: Option<crate::api::Endpoint>, options: &Output) ->
     };
 
     if options.shell {
+        if let Some(profile) = name {
+            let quoted = profile.replace("'", "'\\''");
+            writeln!(output, "export CLASHPT_PROXY_PROFILE='{quoted}'")?;
+        } else {
+            writeln!(output, "unset CLASHPT_PROXY_PROFILE")?;
+        }
         for line in lines {
             writeln!(output, "{line}")?;
         }

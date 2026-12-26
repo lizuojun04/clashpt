@@ -230,7 +230,7 @@ pub fn apply(source: &Path, mihomo: &Path, uid: u32, workers: Option<NonZeroUsiz
     };
     let same_user = fs::metadata(&client_path).is_ok_and(|meta| meta.uid() == uid);
     let previous_endpoint = previous_settings.as_ref().filter(|_| same_user).map(|settings| &settings.endpoint);
-    let (endpoint, runtime) = config::runtime(&raw, previous_endpoint, true, None, Path::new(GATEWAY_SOCKET))?;
+    let (endpoint, runtime) = config::runtime(&raw, previous_endpoint, true, None, Path::new(GATEWAY_SOCKET), Ok)?;
     let workers = workers
         .or_else(|| previous_settings.as_ref().map(|settings| settings.workers))
         .unwrap_or(gateway::DEFAULT_WORKERS);

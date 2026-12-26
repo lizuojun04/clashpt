@@ -10,7 +10,7 @@ mod tui;
 
 use anyhow::{Context, Result, bail, ensure};
 use api::Client;
-use clap::{CommandFactory, Parser, Subcommand};
+use clap::{Args, CommandFactory, Parser, Subcommand};
 use service::Service;
 use std::{io::{self, Write}, path::PathBuf};
 
@@ -34,19 +34,23 @@ struct Cli {
 enum Command {
     /// Open the interactive Mihomo dashboard
     Tui {
+        /// Initially inspect this profile
+        name: Option<String>,
         /// Read ClashPT settings from this YAML file (default: ~/.config/clashpt/clashpt.yaml)
         #[arg(long)]
         config: Option<PathBuf>,
     },
-    /// Start Mihomo
-    Start,
-    /// Stop Mihomo
-    Stop,
-    /// Configure the current shell proxy with the zsh integration, or print shell commands
+    /// Start a profile or all profiles
+    Start(Target),
+    /// Stop a profile or all profiles
+    Stop(Target),
+    /// Configure Bash/Zsh proxy variables or print shell commands
     #[command(subcommand)]
     Proxy(Proxy),
     /// Show service status and the local proxy address
     Status {
+        /// Show one profile in detail (default: list all)
+        name: Option<String>,
         #[arg(long)]
         json: bool,
         /// Read status indicator settings from this YAML file (default: ~/.config/clashpt/clashpt.yaml)
@@ -57,8 +61,18 @@ enum Command {
     #[command(subcommand)]
     Profile(Profile),
     /// List and switch proxy group selections
-    #[command(subcommand)]
-    Nodes(Nodes),
+    Nodes {
+        #[arg(long, global = true)]
+        profile: Option<String>,
+        #[command(subcommand)]
+        command: Nodes,
+    },
+    /// Run a command using a running profile's proxy variables
+    Run {
+        name: String,
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        command: Vec<std::ffi::OsString>,
+    },
     /// Install or update the system service as an administrator
     #[command(subcommand)]
     System(System),
@@ -68,10 +82,23 @@ enum Command {
     UninstallRuntime,
 }
 
+#[derive(Args)]
+struct Target {
+    /// Profile name (defaults to the selected profile)
+    name: Option<String>,
+    /// Apply to every saved profile
+    #[arg(long, conflicts_with = "name")]
+    all: bool,
+}
+
 #[derive(Subcommand)]
 enum Proxy {
     /// Export proxy variables for the configured mixed port
-    On(proxy::Output),
+    On {
+        name: Option<String>,
+        #[command(flatten)]
+        output: proxy::Output,
+    },
     /// Unset proxy variables
     Off(proxy::Output),
 }
@@ -81,6 +108,9 @@ enum Profile {
     /// Save a complete Mihomo configuration file
     Import {
         path: PathBuf,
+        /// Pin the local HTTP/SOCKS5 port across updates
+        #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
+        port: Option<u16>,
         /// Profile name (default: reuse the source or pick a new name)
         #[arg(long)]
         name: Option<String>,
@@ -89,23 +119,32 @@ enum Profile {
     Subscribe {
         /// Omit the URL to read it from standard input
         url: Option<String>,
+        /// Pin the local HTTP/SOCKS5 port across updates
+        #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
+        port: Option<u16>,
         /// Profile name (default: reuse the source or pick a new name)
         #[arg(long)]
         name: Option<String>,
     },
-    /// List saved profiles and show which one is active
+    /// List saved profiles and show their ports and running states
     List {
         #[arg(long)]
         json: bool,
     },
-    /// Activate a saved profile
+    /// Read or change a profile's local HTTP/SOCKS5 port
+    Port {
+        name: String,
+        #[arg(value_parser = clap::value_parser!(u16).range(1..))]
+        port: Option<u16>,
+    },
+    /// Select a profile for commands that omit a name
     Use { name: String },
     /// Delete a saved profile
     #[command(visible_alias = "remove")]
     Delete { name: String },
-    /// Download a saved subscription again (default: the active profile)
+    /// Download a saved subscription again (default: the selected profile)
     Update { name: Option<String> },
-    /// Write a profile's original YAML to standard output (default: the active profile)
+    /// Write a profile's original YAML to standard output (default: the selected profile)
     Export { name: Option<String> },
 }
 
@@ -168,49 +207,72 @@ fn run(cli: Cli) -> Result<()> {
     }
 
     if let Command::Proxy(Proxy::Off(ref output)) = command {
-        return proxy::print(None, output);
+        return proxy::print(None, None, output);
     }
 
     let service = if cli.system { None } else { Some(Service::new(cli.data_dir, cli.mihomo)?) };
-    let endpoint = || {
-        match &service {
-            Some(service) => Ok(service.profile()?.context("import a configuration first")?.endpoint),
-            None => system::endpoint(),
+    let endpoint = |name: Option<&str>| -> Result<(Option<String>, api::Endpoint)> {
+        if let Some(service) = &service {
+            let (name, endpoint) = service.endpoint(name)?;
+            Ok((Some(name), endpoint))
+        } else {
+            ensure!(name.is_none(), "system mode has a single instance");
+            Ok((None, system::endpoint()?))
         }
+    };
+    let change_state = |target: Target, running: bool| -> Result<()> {
+        if let Some(service) = &service {
+            service.set_running(target.name.as_deref(), target.all, running)?;
+            if target.all {
+                return status::print_profiles(&service.list_profiles()?, None);
+            }
+        } else {
+            ensure!(!target.all && target.name.is_none(), "system mode has a single instance");
+            system::control(if running { "start" } else { "stop" })?;
+        }
+        status::print_state(running)
     };
 
     match command {
-        Command::Tui { config } => {
+        Command::Tui { config, name } => {
             let (backend, workers) = if let Some(service) = &service {
-                (tui::Backend::user(service.clone()), None)
+                (tui::Backend::user(service.clone(), name)?, None)
             } else {
+                ensure!(name.is_none(), "system mode has a single instance");
                 let settings = system::client_settings()?;
                 (tui::Backend::system(Client::new(settings.endpoint)?), Some(settings.workers))
             };
             tui::run(backend, config.as_deref(), workers)?;
         }
-        Command::Start => {
-            match &service {
-                Some(service) => service.start()?,
-                None => system::control("start")?,
-            }
-            status::print_state(true)?;
+        Command::Start(target) => change_state(target, true)?,
+        Command::Stop(target) => change_state(target, false)?,
+        Command::Proxy(Proxy::On { name, output }) => {
+            let (name, endpoint) = endpoint(name.as_deref())?;
+            proxy::print(Some(endpoint), name.as_deref(), &output)?;
         }
-        Command::Stop => {
-            match &service {
-                Some(service) => service.stop()?,
-                None => system::control("stop")?,
-            }
-            status::print_state(false)?;
-        }
-        Command::Proxy(Proxy::On(output)) => proxy::print(Some(endpoint()?), &output)?,
         Command::Proxy(Proxy::Off(_)) => unreachable!(),
-        Command::Status { json, config } => match &service {
+        Command::Run { name, command } => {
+            let service = service.context("run requires a user profile")?;
+            let (endpoint, running) = service.status(&name)?;
+            ensure!(running, "profile {name:?} is stopped");
+            proxy::run(endpoint.mixed_port, &command)?;
+        }
+        Command::Status { json, config, name } => match &service {
             Some(service) => {
-                let (endpoint, running) = service.status()?;
-                status::print(endpoint, running, json, config.as_deref())?;
+                if let Some(name) = name {
+                    let (endpoint, running) = service.status(&name)?;
+                    status::print(Some(endpoint), running, json, config.as_deref())?;
+                } else {
+                    let profiles = service.list_profiles()?;
+                    if json {
+                        println!("{}", serde_json::to_string(&profiles)?);
+                    } else {
+                        status::print_profiles(&profiles, config.as_deref())?;
+                    }
+                }
             }
             None => {
+                ensure!(name.is_none(), "system mode has a single instance");
                 let endpoint = system::endpoint()?;
                 let running = Client::new(endpoint.clone())?.ready();
                 status::print(Some(endpoint), running, json, config.as_deref())?;
@@ -221,11 +283,11 @@ fn run(cli: Cli) -> Result<()> {
                 bail!("use profile commands in user mode, then run sudo clashpt system apply <file>");
             };
             match profile {
-                Profile::Import { path, name } => {
-                    let name = service.import(&path, name.as_deref())?;
-                    status::print_success(&format!("Saved profile {name}"))?;
+                Profile::Import { path, name, port } => {
+                    let (name, port) = service.import(&path, name.as_deref(), port)?;
+                    status::print_success(&format!("Saved profile {name} · 127.0.0.1:{port}"))?;
                 }
-                Profile::Subscribe { url, name } => {
+                Profile::Subscribe { url, name, port } => {
                     let url = match url {
                         Some(url) => url,
                         None => {
@@ -235,46 +297,47 @@ fn run(cli: Cli) -> Result<()> {
                         }
                     };
                     ensure!(!url.is_empty(), "provide a subscription URL");
-                    let name = service.subscribe(url, name.as_deref())?;
-                    status::print_success(&format!("Saved profile {name}"))?;
+                    let (name, port) = service.subscribe(url, name.as_deref(), port)?;
+                    status::print_success(&format!("Saved profile {name} · 127.0.0.1:{port}"))?;
                 }
                 Profile::List { json } => {
                     let profiles = service.list_profiles()?;
                     if json {
                         println!("{}", serde_json::to_string(&profiles)?);
                     } else {
-                        status::print_profiles(&profiles)?;
+                        status::print_profiles(&profiles, None)?;
+                    }
+                }
+                Profile::Port { name, port } => {
+                    if let Some(port) = port {
+                        service.set_port(&name, port)?;
+                        status::print_success(&format!("{name} · 127.0.0.1:{port}"))?;
+                    } else {
+                        println!("{}", service.endpoint(Some(&name))?.1.mixed_port);
                     }
                 }
                 Profile::Use { name } => {
                     service.activate(&name)?;
-                    status::print_success(&format!("Active profile: {}", name.trim()))?;
+                    status::print_success(&format!("Selected profile: {}", name.trim()))?;
                 }
                 Profile::Delete { name } => {
                     let deleted = service.delete_profile(&name)?;
                     status::print_success(&deleted.message(&name))?;
                 }
                 Profile::Update { name } => {
-                    let name = service.update(name.as_deref())?;
-                    status::print_success(&format!("Updated profile {name}"))?;
+                    let (name, port) = service.update(name.as_deref())?;
+                    status::print_success(&format!("Updated profile {name} · 127.0.0.1:{port}"))?;
                 }
                 Profile::Export { name } => io::stdout().lock().write_all(&service.export(name.as_deref())?)?,
             }
         }
-        Command::Nodes(command) => {
-            let client = Client::new(endpoint()?)?;
+        Command::Nodes { command, profile } => {
+            let client = Client::new(endpoint(profile.as_deref())?.1)?;
             match command {
                 Nodes::List { json: true } => {
                     println!("{}", serde_json::to_string(&client.groups()?)?);
                 }
-                Nodes::List { json: false } => {
-                    for group in client.groups()? {
-                        println!("{} ({})", group.name, group.kind);
-                        for node in group.all {
-                            println!("  {} {node}", if node == group.now { '*' } else { ' ' });
-                        }
-                    }
-                }
+                Nodes::List { json: false } => status::print_nodes(&client.groups()?)?,
                 Nodes::Select { group, node } => {
                     client.select(&group, &node)?;
                     status::print_success("Node switched")?;

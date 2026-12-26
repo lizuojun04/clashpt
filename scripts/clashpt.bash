@@ -37,25 +37,18 @@ _clashpt_proxy_matches() (
 )
 
 _clashpt_sync_proxy() {
-    local previous="$1" current state
+    local profile="$1" state
     shift
-    if current=$(_clashpt_exec "$@" proxy on --shell 2>/dev/null); then
-        if [[ "$current" != "$previous" ]]; then
-            builtin eval "$current"
-        fi
+    if state=$(_clashpt_exec "$@" status "$profile" --json 2>/dev/null) && [[ "$state" == *'"running":true'* ]]; then
+        _clashpt_set_proxy "$@" proxy on "$profile"
     else
-        state=$(_clashpt_exec "$@" status --json) || return
-        if [[ "$state" == *'"proxy":null'* ]]; then
-            _clashpt_set_proxy "$@" proxy off
-        else
-            _clashpt_set_proxy "$@" proxy on
-        fi
+        _clashpt_set_proxy "$@" proxy off
     fi
 }
 
 clashpt() {
     local -a args=("$@") options=()
-    local subcommand='' action='' previous='' index
+    local subcommand='' action='' previous='' tracked='' system='' index
 
     for (( index = 0; index < ${#args[@]}; index++ )); do
         case "${args[index]}" in
@@ -66,7 +59,9 @@ clashpt() {
                     options+=("${args[index]}")
                 fi
                 ;;
-            --system|--data-dir=*|--mihomo=*) options+=("${args[index]}") ;;
+            --system) system=yes; options+=(--system) ;;
+            --all) action=all ;;
+            --data-dir=*|--mihomo=*) options+=("${args[index]}") ;;
             --config) index=$((index + 1)) ;;
             -h|--help|-V|--version|--shell|--applied)
                 _clashpt_exec "${args[@]}"
@@ -77,7 +72,7 @@ clashpt() {
             *)
                 if [[ -z "$subcommand" ]]; then
                     subcommand="${args[index]}"
-                elif [[ ( "$subcommand" == proxy || "$subcommand" == profile ) && -z "$action" ]]; then
+                elif [[ -z "$action" ]]; then
                     action="${args[index]}"
                 fi
                 ;;
@@ -85,15 +80,11 @@ clashpt() {
     done
 
     case "$subcommand" in
-        start|stop)
-            _clashpt_exec "${args[@]}" >/dev/null || return
-            if [[ "$subcommand" == start ]]; then
-                action=on
-            else
-                action=off
+        start)
+            _clashpt_exec "${args[@]}" || return
+            if [[ -z "$action" ]]; then
+                _clashpt_set_proxy "${options[@]}" proxy on
             fi
-            _clashpt_set_proxy "${options[@]}" proxy "$action" || return
-            _clashpt_exec "${options[@]}" status
             ;;
         proxy)
             if [[ "$action" == on || "$action" == off ]]; then
@@ -102,18 +93,24 @@ clashpt() {
                 _clashpt_exec "${args[@]}"
             fi
             ;;
-        tui|profile)
-            if [[ "$subcommand" == profile && "$action" != use ]]; then
-                _clashpt_exec "${args[@]}"
-                return
+        stop|tui|profile)
+            if [[ -n "$system" ]]; then
+                _clashpt_exec "${args[@]}" || return
+                if [[ "$subcommand" == stop ]]; then
+                    _clashpt_set_proxy "${options[@]}" proxy off
+                fi
+                return 0
             fi
-            previous=$(_clashpt_exec "${options[@]}" proxy on --shell 2>/dev/null) || previous=''
-            if ! _clashpt_proxy_matches "$previous"; then
-                previous=''
+            tracked=${CLASHPT_PROXY_PROFILE-}
+            if [[ -n "$tracked" ]]; then
+                previous=$(_clashpt_exec "${options[@]}" proxy on "$tracked" --shell 2>/dev/null) || previous=''
+                if ! _clashpt_proxy_matches "$previous"; then
+                    tracked=''
+                fi
             fi
             _clashpt_exec "${args[@]}" || return
-            if [[ -n "$previous" ]]; then
-                _clashpt_sync_proxy "$previous" "${options[@]}"
+            if [[ -n "$tracked" ]]; then
+                _clashpt_sync_proxy "$tracked" "${options[@]}"
             fi
             ;;
         *) _clashpt_exec "${args[@]}" ;;

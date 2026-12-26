@@ -4,9 +4,10 @@ latency_test:
 
 # Display symbols for the TUI and status command.
 indicators:
-  active_node: "●"
-  running: "●"
-  stopped: "●"
+  active_node: ""
+  active_profile: ""
+  running: ""
+  stopped: ""
 
 # Display colors. Use terminal names (cyan, dark-gray, reset), quoted RGB
 # values ("#RRGGBB"), or quoted ANSI palette indices ("0"–"255").
@@ -16,8 +17,9 @@ theme:
   secondary_text: "#96b4fa"
   accent: cyan
   active_tab_text: "#ff9e64"
-  active_node_indicator: cyan
-  running_indicator: "#13d84a"
+  active_node_indicator: "#3dceac"
+  active_profile_indicator: "#20c9bd"
+  running_indicator: "#3dceac"
   stopped_indicator: red
   footer_info: blue
   footer_warning: yellow

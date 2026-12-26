@@ -1,7 +1,7 @@
 use crate::{api::Endpoint, service::ProfileInfo, settings::Settings};
 use anyhow::Result;
 use crossterm::style::Stylize;
-use ratatui::text::Line;
+use ratatui::{style::Style, text::{Line, Span}};
 use std::{io::{self, IsTerminal, Write}, path::Path};
 
 pub(crate) fn print(endpoint: Option<Endpoint>, running: bool, json: bool, config: Option<&Path>) -> Result<()> {
@@ -35,7 +35,28 @@ pub(crate) fn print(endpoint: Option<Endpoint>, running: bool, json: bool, confi
     write_box(&mut output, lines)
 }
 
-pub(crate) fn print_profiles(profiles: &[ProfileInfo]) -> Result<()> {
+pub(crate) fn print_nodes(groups: &[crate::api::Group]) -> Result<()> {
+    let settings = Settings::load(None)?;
+    let stdout = io::stdout();
+    let mut output = stdout.lock();
+    let symbol = settings.indicators.active_node.as_str();
+    let blank = " ".repeat(Line::raw(symbol).width());
+    let selected = if use_color(&stdout) && !symbol.is_empty() {
+        symbol.with(settings.theme.active_node_indicator.into()).to_string()
+    } else {
+        symbol.to_owned()
+    };
+    for group in groups {
+        writeln!(output, "{} ({})", group.name, group.kind)?;
+        for node in &group.all {
+            let marker = if node == &group.now { &selected } else { &blank };
+            writeln!(output, "  {marker} {node}")?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn print_profiles(profiles: &[ProfileInfo], config: Option<&Path>) -> Result<()> {
     let stdout = io::stdout();
     let mut output = stdout.lock();
     if profiles.is_empty() {
@@ -43,33 +64,51 @@ pub(crate) fn print_profiles(profiles: &[ProfileInfo]) -> Result<()> {
         return write_box(&mut output, vec![(text.clone(), text)]);
     }
 
-    let settings = Settings::load(None)?;
-    let symbol = settings.indicators.active_profile();
-    let color = settings.theme.profile_indicator();
+    let settings = Settings::load(config)?;
+    let (header, rows) = profile_rows(profiles, &settings);
     let colored = use_color(&stdout);
-    let lines = profile_rows(profiles, symbol).into_iter().map(|(active, marker, row)| {
-        let plain = format!("{marker}{row}");
-        let styled = if active && colored && !symbol.is_empty() {
-            format!("{} {row}", symbol.with(color.into()))
-        } else {
-            plain.clone()
-        };
+    let lines = std::iter::once(header).chain(rows).map(|line| {
+        let plain = line.to_string();
+        let styled = line.spans.iter().map(|span| {
+            if colored && let Some(color) = span.style.fg && !span.content.is_empty() {
+                span.content.as_ref().with(color.into()).to_string()
+            } else {
+                span.content.to_string()
+            }
+        }).collect::<String>();
         (plain, styled)
     }).collect();
     write_box(&mut output, lines)
 }
 
-pub(crate) fn profile_rows(profiles: &[ProfileInfo], symbol: &str) -> Vec<(bool, String, String)> {
-    let prefix = if symbol.is_empty() { String::new() } else { format!("{symbol} ") };
-    let indent = " ".repeat(Line::raw(prefix.as_str()).width());
-    let name_width = profiles.iter().map(|profile| Line::raw(profile.name.as_str()).width()).max().unwrap_or(0);
-    let type_width = profiles.iter().map(|profile| profile.source.len()).max().unwrap_or(0);
-    profiles.iter().map(|profile| {
-        let name_padding = " ".repeat(name_width - Line::raw(profile.name.as_str()).width());
-        let row = format!("{}{name_padding}  {:<type_width$}  {}", profile.name, profile.source, profile.mixed_port);
-        let marker = if profile.active { prefix.clone() } else { indent.clone() };
-        (profile.active, marker, row)
-    }).collect()
+pub(crate) fn profile_rows(profiles: &[ProfileInfo], settings: &Settings) -> (Line<'static>, Vec<Line<'static>>) {
+    let indicators = &settings.indicators;
+    let theme = &settings.theme;
+    let marker = indicators.active_profile();
+    let width = |text: &str| Line::raw(text).width();
+    let marker_width = width(marker) + usize::from(!marker.is_empty());
+    let name_width = profiles.iter().map(|p| width(&p.name)).max().unwrap_or(0).max("Profile".len());
+    let dot_width = width(&indicators.running).max(width(&indicators.stopped));
+    let status_width = dot_width + usize::from(dot_width > 0) + "running".len();
+    let header = Line::raw(format!(
+        "{}{:<name_width$}  {:<status_width$}  {:<15}  Source",
+        " ".repeat(marker_width), "Profile", "Status", "Proxy",
+    ));
+    let rows = profiles.iter().map(|profile| {
+        let arrow = if profile.active { marker } else { "" };
+        let dot = indicators.service(profile.running);
+        let name_padding = " ".repeat(name_width - width(&profile.name));
+        let dot_padding = " ".repeat(dot_width - width(dot) + usize::from(dot_width > 0));
+        let state = state_name(profile.running);
+        Line::from(vec![
+            Span::styled(arrow.to_owned(), Style::new().fg(theme.profile_indicator())),
+            Span::raw(" ".repeat(marker_width - width(arrow))),
+            Span::raw(format!("{}{name_padding}  ", profile.name)),
+            Span::styled(dot.to_owned(), Style::new().fg(theme.service_indicator(profile.running))),
+            Span::raw(format!("{dot_padding}{state}  127.0.0.1:{:<5}  {}", profile.mixed_port, profile.source)),
+        ])
+    }).collect();
+    (header, rows)
 }
 
 pub(crate) fn write_box(output: &mut impl Write, lines: Vec<(String, String)>) -> Result<()> {
@@ -117,11 +156,11 @@ fn state_name(running: bool) -> &'static str {
 }
 
 fn marked_line(settings: &Settings, running: bool, message: &str, use_color: bool) -> (String, String) {
-    let symbol = if running { &settings.indicators.running } else { &settings.indicators.stopped };
+    let symbol = settings.indicators.service(running);
     let plain_state = if symbol.is_empty() { message.to_owned() } else { format!("{symbol} {message}") };
     let styled_state = if use_color && !symbol.is_empty() {
         let color = settings.theme.service_indicator(running);
-        format!("{} {message}", symbol.as_str().with(color.into()))
+        format!("{} {message}", symbol.with(color.into()))
     } else {
         plain_state.clone()
     };

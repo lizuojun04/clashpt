@@ -17,11 +17,14 @@ pub(super) fn draw(app: &mut App, frame: &mut Frame<'_>, settings: &Settings) {
     ]).areas(area);
     let page = app.page;
     let labels = Page::NAMES.iter().enumerate().map(|(i, title)| format!("{} {title}", i + 1));
+    let title = app.profiles.iter().find(|p| p.active)
+        .map(|p| format!(" ClashPT · {} :{} ", clean(&p.name), p.mixed_port))
+        .unwrap_or_else(|| " ClashPT ".into());
     frame.render_widget(Tabs::new(labels)
         .select(page.index())
         .style(theme.secondary())
         .highlight_style(theme.active_tab())
-        .block(panel(theme, " ClashPT ", false).title(Line::from(" ? Keys ").right_aligned())), tabs);
+        .block(panel(theme, title, false).title(Line::from(" ? Keys ").right_aligned())), tabs);
 
     match page {
         Page::Overview => overview(frame, body, &app.overview, theme),
@@ -41,6 +44,22 @@ pub(super) fn draw(app: &mut App, frame: &mut Frame<'_>, settings: &Settings) {
     frame.render_widget(Paragraph::new(Line::from(notice)), status);
     if let Some(offset) = &mut app.help_offset {
         help::draw(frame, page, offset, theme);
+    }
+    if let Some(editor) = &app.port_editor {
+        let width = area.width.min(54);
+        let height = area.height.min(7);
+        let popup = Rect::new(area.x + (area.width - width) / 2, area.y + (area.height - height) / 2, width, height);
+        frame.render_widget(Clear, popup);
+        let block = panel(theme, " HTTP / SOCKS5 port ", true)
+            .style(theme.popup()).border_style(theme.popup_border());
+        let lines = vec![
+            Line::from(format!("{} · current port {}", clean(&editor.name), editor.current)),
+            Line::default(),
+            Line::styled(format!("{}▏", editor.input), theme.accent()),
+            Line::default(),
+            Line::from("Enter Apply   Esc Cancel"),
+        ];
+        frame.render_widget(Paragraph::new(lines).alignment(Alignment::Center).block(block), popup);
     }
     if let Some(name) = &app.delete_confirmation {
         confirm_delete(frame, name, theme);
@@ -191,7 +210,7 @@ fn proxy_row(theme: &Theme, name: &str, kind: &str, delay: Option<u64>, indicato
         Some(ms) => format!("{ms} ms"),
     };
     ListItem::new(Line::from(vec![
-        Span::styled(indicator.to_owned(), theme.active_node_indicator()),
+        Span::styled(indicator.to_owned(), Style::new().fg(theme.active_node_indicator)),
         Span::styled(format!("{value:>8}  "), theme.latency(delay)),
         Span::raw(clean(name)),
         Span::styled(format!("  {}", clean(kind)), theme.secondary()),
@@ -236,15 +255,12 @@ fn connections(frame: &mut Frame<'_>, area: Rect, app: &mut App, theme: &Theme) 
 
 fn profiles(frame: &mut Frame<'_>, area: Rect, app: &mut App, settings: &Settings) {
     let theme = &settings.theme;
-    let color = Style::new().fg(theme.profile_indicator());
-    let rows = status::profile_rows(&app.profiles, settings.indicators.active_profile())
-        .into_iter().map(|(_, marker, text)| ListItem::new(Line::from(vec![
-            Span::styled(marker, color),
-            Span::raw(clean(&text)),
-        ])));
-    let list = List::new(rows).block(panel(theme, " Saved profiles ", true).padding(Padding::new(1, 0, 0, 0)))
-        .highlight_style(theme.selection(true));
-    frame.render_stateful_widget(list, area, &mut app.profile_cursor);
+    let mut block = panel(theme, " Saved profiles ", true).padding(Padding::new(1, 0, 0, 0));
+    if !app.profiles.is_empty() {
+        block = block.title_bottom(" p Port   s Start/stop   Enter View   x Delete ");
+    }
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
     if app.profiles.is_empty() {
         let label = if app.system_mode {
             "System profiles are applied with sudo clashpt system apply"
@@ -252,7 +268,13 @@ fn profiles(frame: &mut Frame<'_>, area: Rect, app: &mut App, settings: &Setting
             "Save a profile with clashpt profile import or profile subscribe"
         };
         empty(frame, area, theme, label);
+        return;
     }
+    let (header, rows) = status::profile_rows(&app.profiles, settings);
+    let [head, body] = Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(inner);
+    frame.render_widget(Paragraph::new(header).style(theme.emphasis()), head);
+    let list = List::new(rows).highlight_style(theme.selection(true));
+    frame.render_stateful_widget(list, body, &mut app.profile_cursor);
 }
 
 fn logs(frame: &mut Frame<'_>, area: Rect, app: &mut App, theme: &Theme) {

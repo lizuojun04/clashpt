@@ -28,7 +28,11 @@ pub(crate) struct Indicators {
 
 impl Indicators {
     pub(crate) fn active_profile(&self) -> &str {
-        self.active_profile.as_deref().unwrap_or(&self.running)
+        self.active_profile.as_deref().unwrap_or("")
+    }
+
+    pub(crate) fn service(&self, running: bool) -> &str {
+        if running { &self.running } else { &self.stopped }
     }
 }
 

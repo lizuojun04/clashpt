@@ -38,7 +38,9 @@ fn page_keys(page: Page) -> &'static [Shortcut] {
         Page::Profiles => &[
             ("↑ ↓ / k j", "Highlight profile"),
             ("PgUp / PgDn", "Move 12 rows"),
-            ("Enter", "Activate profile"),
+            ("Enter", "View this profile"),
+            ("s", "Start or stop profile"),
+            ("p", "Change HTTP/SOCKS5 port"),
             ("Delete / x", "Delete profile"),
         ],
         Page::Logs => &[

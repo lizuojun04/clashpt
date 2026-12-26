@@ -88,8 +88,8 @@ main() {
     if [ -x "$bundled_manager" ]; then manager=$bundled_manager; fi
     for directory in "$settings_dir" "$legacy_dir" "$data_dir"; do
         [ -n "$directory" ] && [ -d "$directory" ] || continue
-        if [ -f "$directory/process.json" ]; then
-            "$manager" --data-dir "$directory" stop || die "could not stop the recorded instance in $directory"
+        if [ -f "$directory/profile.json" ]; then
+            "$manager" --data-dir "$directory" stop --all || die "could not stop all instances in $directory"
         fi
     done
     if [ -n "$data_dir" ] && [ -f "$data_dir/profile.json" ] &&

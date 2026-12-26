@@ -81,7 +81,7 @@ fn set(map: &mut Mapping, key: &str, value: impl Into<Value>) {
     map.insert(Value::from(key), value.into());
 }
 
-pub fn runtime(raw: &[u8], previous: Option<&Endpoint>, tun_enabled: bool, source_dir: Option<&Path>, socket: &Path) -> Result<(Endpoint, Vec<u8>)> {
+pub fn runtime(raw: &[u8], previous: Option<&Endpoint>, tun_enabled: bool, source_dir: Option<&Path>, socket: &Path, choose_port: impl FnOnce(u16) -> Result<u16>) -> Result<(Endpoint, Vec<u8>)> {
     let mut document: Value = serde_yaml::from_slice(raw)
         .map_err(|error| match error.location() {
             Some(location) => anyhow::anyhow!("invalid YAML at line {}, column {}", location.line(), location.column()),
@@ -92,7 +92,8 @@ pub fn runtime(raw: &[u8], previous: Option<&Endpoint>, tun_enabled: bool, sourc
     ensure!(["proxy-groups", "rules"].iter().any(|key| map.contains_key(*key)),
         "expected a complete Mihomo configuration with proxy-groups or rules");
 
-    let endpoint = endpoints(map, previous, socket)?;
+    let mut endpoint = endpoints(map, previous, socket)?;
+    endpoint.mixed_port = choose_port(endpoint.mixed_port)?;
 
     for key in ["port", "socks-port", "redir-port", "tproxy-port", "listeners",
         "external-controller-tls", "external-controller-unix", "external-controller-pipe",

@@ -6,7 +6,7 @@ use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
     io::{self, Write},
-    net::TcpListener,
+    net::{Ipv4Addr, TcpListener, TcpStream, UdpSocket},
     os::{fd::{AsRawFd, FromRawFd}, unix::{fs::OpenOptionsExt, process::CommandExt}},
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -14,22 +14,18 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[derive(Clone, Deserialize, Serialize)]
-pub struct Profile {
-    pub endpoint: Endpoint,
+#[derive(Deserialize, Serialize)]
+struct Profile {
+    endpoint: Endpoint,
     generation: String,
     source: Source,
-    #[serde(default)]
-    core: Option<String>,
+    core: String,
+    port_override: Option<u16>,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
 enum Source {
-    File {
-        base: PathBuf,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        path: Option<PathBuf>,
-    },
+    File { base: PathBuf, path: PathBuf },
     Subscription { url: String },
 }
 
@@ -40,10 +36,6 @@ struct Profiles {
 }
 
 impl Profiles {
-    fn active(&self) -> Option<&Profile> {
-        self.active.as_ref().and_then(|name| self.profiles.get(name))
-    }
-
     fn name(&self, name: Option<&str>) -> Result<String> {
         let name = name.or(self.active.as_deref()).unwrap_or("default").trim();
         ensure!(!name.is_empty() && !name.chars().any(char::is_control),
@@ -56,18 +48,12 @@ impl Profiles {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum StoredProfiles {
-    Current(Profiles),
-    Legacy(Profile),
-}
-
 #[derive(Serialize)]
 pub struct ProfileInfo {
     pub name: String,
     pub source: &'static str,
     pub active: bool,
+    pub running: bool,
     pub mixed_port: u16,
 }
 
@@ -81,8 +67,8 @@ impl DeletedProfile {
         let mut message = format!("Deleted profile {}", name.trim());
         if self.active_changed {
             match &self.active {
-                Some(active) => message.push_str(&format!(" · Active profile: {active}")),
-                None => message.push_str(" · No active profile"),
+                Some(active) => message.push_str(&format!(" · Selected profile: {active}")),
+                None => message.push_str(" · No selected profile"),
             }
         }
         message
@@ -126,23 +112,12 @@ impl Service {
     pub fn uninstall_runtime(&self) -> Result<()> {
         let _lock = self.lock()?;
         let profiles = self.profiles()?;
-        self.stop_locked()?;
         for profile in profiles.profiles.values() {
-            for (parent, name, files) in [
-                (self.dir.clone(), Some(&profile.generation), &["source.yaml", "config.yaml"][..]),
-                (self.dir.join("core"), profile.core.as_ref(), &["cache.db", "geoip.metadb", "geoip.dat", "geosite.dat", "ASN.mmdb", "Country.mmdb"][..]),
-            ] {
-                let Some(name) = name else { continue };
-                let directory = parent.join(name);
-                if !name.starts_with("profile-") || name.contains('/') ||
-                    !fs::symlink_metadata(&parent).is_ok_and(|m| m.is_dir()) ||
-                    !fs::symlink_metadata(&directory).is_ok_and(|m| m.is_dir()) { continue; }
-                for file in files {
-                    let path = directory.join(file);
-                    if fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) { fs::remove_file(path)?; }
-                }
-                let _ = fs::remove_dir(directory);
-            }
+            self.stop_locked(profile)?;
+        }
+        for profile in profiles.profiles.values() {
+            remove_profile_dir(&self.dir, &profile.generation);
+            remove_profile_dir(&self.dir.join("core"), &profile.core);
         }
         for name in ["profile.json", "validate.log", "mihomo.log", ".clashpt-runtime"] {
             match fs::remove_file(self.dir.join(name)) {
@@ -157,40 +132,45 @@ impl Service {
         self.dir.join("profile.json")
     }
 
-    fn process_path(&self) -> PathBuf {
-        self.dir.join("process.json")
+    fn core_dir(&self, profile: &Profile) -> PathBuf {
+        self.dir.join("core").join(&profile.core)
+    }
+
+    fn process_path(&self, profile: &Profile) -> PathBuf {
+        self.core_dir(profile).join("process.json")
     }
 
     fn profiles(&self) -> Result<Profiles> {
-        let mut profiles = match optional_json(&self.profile_path())? {
-            Some(StoredProfiles::Current(profiles)) => profiles,
-            Some(StoredProfiles::Legacy(profile)) => {
-                let name = String::from("default");
-                Profiles { active: Some(name.clone()), profiles: BTreeMap::from([(name, profile)]) }
-            }
-            None => Profiles::default(),
-        };
-        if !profiles.profiles.is_empty() {
-            let socket = self.control_socket()?;
-            for profile in profiles.profiles.values_mut() { profile.endpoint.socket = socket.clone(); }
+        let mut profiles: Profiles = optional_json(&self.profile_path())?.unwrap_or_default();
+        if profiles.profiles.is_empty() { return Ok(profiles); }
+        let directory = self.socket_directory()?;
+        let machine = fs::read("/etc/machine-id")?;
+        for profile in profiles.profiles.values_mut() {
+            ensure!(valid_directory(&profile.core) && valid_directory(&profile.generation),
+                "invalid profile directory");
+            profile.endpoint.socket = self.control_socket(&directory, &machine, &profile.core);
         }
         Ok(profiles)
     }
 
-    pub fn profile(&self) -> Result<Option<Profile>> {
-        Ok(self.profiles()?.active().cloned())
+    pub fn endpoint(&self, name: Option<&str>) -> Result<(String, Endpoint)> {
+        let profiles = self.profiles()?;
+        let name = profiles.name(name)?;
+        let endpoint = profiles.get(&name)?.endpoint.clone();
+        Ok((name, endpoint))
     }
 
     pub fn list_profiles(&self) -> Result<Vec<ProfileInfo>> {
         let Profiles { active, profiles } = self.profiles()?;
-        Ok(profiles.into_iter().map(|(name, profile)| {
+        profiles.into_iter().map(|(name, profile)| {
             let selected = active.as_ref() == Some(&name);
+            let running = self.running_process(&profile)?.is_some();
             let source = match profile.source {
                 Source::File { .. } => "file",
                 Source::Subscription { .. } => "subscription",
             };
-            ProfileInfo { name, source, active: selected, mixed_port: profile.endpoint.mixed_port }
-        }).collect())
+            Ok(ProfileInfo { name, source, active: selected, running, mixed_port: profile.endpoint.mixed_port })
+        }).collect()
     }
 
     fn config_path(&self, profile: &Profile) -> PathBuf {
@@ -199,13 +179,13 @@ impl Service {
 
     fn command(&self, profile: &Profile) -> Result<Command> {
         let mut command = Command::new(&self.mihomo);
-        let mut core_dir = self.dir.join("core");
-        if let Some(core) = &profile.core {
-            core_dir.push(core);
-        }
+        let core_dir = self.core_dir(profile);
         let exe = std::env::current_exe()?;
         if let Some(prefix) = exe.parent().and_then(Path::parent) {
-            let seed = prefix.join("share/clashpt/geodata");
+            let mut seed = prefix.join("share/clashpt/geodata");
+            if !seed.is_dir() && prefix.ends_with("target") {
+                seed = prefix.join("../data/geodata");
+            }
             if seed.is_dir() {
                 for name in ["geoip.metadb", "geoip.dat", "geosite.dat", "ASN.mmdb"] {
                     let dest = core_dir.join(name);
@@ -227,23 +207,27 @@ impl Service {
         Ok(command)
     }
 
-    pub fn import(&self, path: &Path, name: Option<&str>) -> Result<String> {
+    pub fn import(&self, path: &Path, name: Option<&str>, port: Option<u16>) -> Result<(String, u16)> {
         let path = path.canonicalize().with_context(|| format!("resolve {}", path.display()))?;
         let base = path.parent().context("configuration has no parent directory")?.to_path_buf();
         let _lock = self.lock()?;
         let raw = config::local(&path)?;
-        self.save(self.profiles()?, name, &raw, Source::File { base, path: Some(path) })
+        self.save(self.profiles()?, name, &raw, Source::File { base, path }, port)
     }
 
-    pub fn subscribe(&self, url: String, name: Option<&str>) -> Result<String> {
+    pub fn subscribe(&self, url: String, name: Option<&str>, port: Option<u16>) -> Result<(String, u16)> {
         let _lock = self.lock()?;
         let profiles = self.profiles()?;
         let url = url.trim().to_owned();
+        if let Some(port) = port {
+            let name = Self::save_name(&profiles, name, &Source::Subscription { url: url.clone() })?;
+            self.check_port(&profiles, &name, port)?;
+        }
         let raw = config::download(&url)?;
-        self.save(profiles, name, &raw, Source::Subscription { url })
+        self.save(profiles, name, &raw, Source::Subscription { url }, port)
     }
 
-    pub fn update(&self, name: Option<&str>) -> Result<String> {
+    pub fn update(&self, name: Option<&str>) -> Result<(String, u16)> {
         let _lock = self.lock()?;
         let profiles = self.profiles()?;
         let name = profiles.name(name)?;
@@ -252,7 +236,7 @@ impl Service {
         };
         let url = url.clone();
         let raw = config::download(&url)?;
-        self.save(profiles, Some(&name), &raw, Source::Subscription { url })
+        self.save(profiles, Some(&name), &raw, Source::Subscription { url }, None)
     }
 
     pub fn export(&self, name: Option<&str>) -> Result<Vec<u8>> {
@@ -262,41 +246,64 @@ impl Service {
         config::local(&self.dir.join(&profile.generation).join("source.yaml"))
     }
 
-    pub fn activate(&self, name: &str) -> Result<bool> {
+    pub fn activate(&self, name: &str) -> Result<()> {
         let _lock = self.lock()?;
         let mut profiles = self.profiles()?;
         let name = profiles.name(Some(name))?;
         profiles.get(&name)?;
         if profiles.active.as_ref() == Some(&name) {
-            return Ok(false);
+            return Ok(());
         }
-        let previous = profiles.active().cloned();
         profiles.active = Some(name);
-        self.commit(previous.as_ref(), &profiles)?;
-        Ok(true)
+        config::write_json(&self.profile_path(), &profiles)
     }
 
     pub fn delete_profile(&self, name: &str) -> Result<DeletedProfile> {
         let _lock = self.lock()?;
         let mut profiles = self.profiles()?;
         let name = profiles.name(Some(name))?;
-        let previous = profiles.active().cloned();
         let removed = profiles.profiles.remove(&name)
             .with_context(|| format!("profile {name:?} was not found"))?;
         let active_changed = profiles.active.as_ref() == Some(&name);
         if active_changed {
             profiles.active = profiles.profiles.keys().next().cloned();
         }
-        self.commit(previous.as_ref(), &profiles)?;
-
+        self.commit(&name, Some(&removed), &profiles)?;
         remove_profile_dir(&self.dir, &removed.generation);
-        if let Some(core) = removed.core {
-            remove_profile_dir(&self.dir.join("core"), &core);
-        }
+        remove_profile_dir(&self.dir.join("core"), &removed.core);
         Ok(DeletedProfile { active: profiles.active, active_changed })
     }
 
-    fn save_name(&self, profiles: &Profiles, name: Option<&str>, source: &Source, raw: &[u8]) -> Result<String> {
+    pub fn set_port(&self, name: &str, port: u16) -> Result<()> {
+        let _lock = self.lock()?;
+        let mut profiles = self.profiles()?;
+        let name = profiles.name(Some(name))?;
+        let profile = profiles.get(&name)?;
+        if profile.endpoint.mixed_port == port {
+            self.check_port(&profiles, &name, port)?;
+            profiles.profiles.get_mut(&name).context("missing profile")?.port_override = Some(port);
+            return config::write_json(&self.profile_path(), &profiles);
+        }
+        let raw = config::local(&self.dir.join(&profile.generation).join("source.yaml"))?;
+        let source = profile.source.clone();
+        self.save(profiles, Some(&name), &raw, source, Some(port))?;
+        Ok(())
+    }
+
+    fn check_port(&self, profiles: &Profiles, name: &str, port: u16) -> Result<()> {
+        ensure!(port > 0, "port must be between 1 and 65535");
+        if let Some((other, _)) = profiles.profiles.iter()
+            .find(|(other, p)| *other != name && p.endpoint.mixed_port == port) {
+            bail!("port {port} is assigned to profile {other:?}");
+        }
+        if let Some(current) = profiles.profiles.get(name)
+            && current.endpoint.mixed_port == port && self.running_process(current)?.is_some() {
+            return Ok(());
+        }
+        check_available(port)
+    }
+
+    fn save_name(profiles: &Profiles, name: Option<&str>, source: &Source) -> Result<String> {
         if let Some(name) = name {
             return profiles.name(Some(name));
         }
@@ -304,16 +311,8 @@ impl Service {
             return Ok("default".into());
         }
 
-        let same_source = |profile: &Profile| match (&profile.source, source) {
-            (Source::Subscription { url: old }, Source::Subscription { url: new }) => old == new,
-            (Source::File { path: Some(old), .. }, Source::File { path: Some(new), .. }) => old == new,
-            (Source::File { base: old, path: None }, Source::File { base: new, .. }) if old == new => {
-                config::local(&self.dir.join(&profile.generation).join("source.yaml"))
-                    .is_ok_and(|saved| saved == raw)
-            }
-            _ => false,
-        };
-        if let Some(active) = &profiles.active && profiles.active().is_some_and(same_source) {
+        let same_source = |profile: &Profile| &profile.source == source;
+        if let Some(active) = &profiles.active && profiles.get(active).is_ok_and(same_source) {
             return Ok(active.clone());
         }
         if let Some((existing, _)) = profiles.profiles.iter().find(|(_, profile)| same_source(profile)) {
@@ -321,7 +320,7 @@ impl Service {
         }
 
         let base = match source {
-            Source::File { path, .. } => path.as_deref().and_then(Path::file_stem)
+            Source::File { path, .. } => path.file_stem()
                 .and_then(|name| name.to_str()).map(str::trim)
                 .filter(|name| !name.is_empty() && !name.chars().any(char::is_control))
                 .unwrap_or("file"),
@@ -335,8 +334,8 @@ impl Service {
             .context("could not choose a profile name")
     }
 
-    fn control_socket(&self) -> Result<PathBuf> {
-        use std::{hash::{Hash, Hasher, DefaultHasher}, os::unix::fs::{MetadataExt, DirBuilderExt}};
+    fn socket_directory(&self) -> Result<PathBuf> {
+        use std::os::unix::fs::{MetadataExt, DirBuilderExt};
         let uid = unsafe { libc::geteuid() };
         let local = PathBuf::from(format!("/run/user/{uid}"));
         let directory = if crate::api::private_socket_directory(&local).is_ok() {
@@ -356,48 +355,72 @@ impl Service {
             _ => {}
         }
         crate::api::private_socket_directory(&directory)?;
-        let mut hash = DefaultHasher::new();
-        self.dir.hash(&mut hash);
-        fs::read("/etc/machine-id")?.hash(&mut hash);
-        Ok(directory.join(format!("{:016x}.sock", hash.finish())))
+        Ok(directory)
     }
 
-    fn save(&self, mut profiles: Profiles, name: Option<&str>, raw: &[u8], source: Source) -> Result<String> {
-        let name = self.save_name(&profiles, name, &source, raw)?;
+    fn control_socket(&self, directory: &Path, machine: &[u8], core: &str) -> PathBuf {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut hash = DefaultHasher::new();
+        self.dir.hash(&mut hash);
+        core.hash(&mut hash);
+        machine.hash(&mut hash);
+        directory.join(format!("{:016x}.sock", hash.finish()))
+    }
+
+    fn save(&self, mut profiles: Profiles, name: Option<&str>, raw: &[u8], source: Source, port: Option<u16>) -> Result<(String, u16)> {
+        let name = Self::save_name(&profiles, name, &source)?;
         let existing = profiles.profiles.get(&name);
-        let previous = profiles.active().cloned();
-        let previous_endpoint = existing.or(previous.as_ref()).map(|profile| &profile.endpoint);
         let base = match &source {
             Source::File { base, .. } => Some(base.as_path()),
             Source::Subscription { .. } => None,
         };
-        let (endpoint, runtime) = config::runtime(raw, previous_endpoint, false, base, &self.control_socket()?)?;
+        let mut new_core = None;
+        let core = if let Some(existing) = existing {
+            existing.core.clone()
+        } else {
+            let directory = tempfile::Builder::new().prefix("profile-").tempdir_in(self.dir.join("core"))?;
+            let core = directory_name(directory.path())?;
+            new_core = Some(directory);
+            core
+        };
+        let mut port_override = port.or_else(|| existing.and_then(|p| p.port_override));
+        let choose_port = |configured| {
+            if let Some(port) = port_override {
+                self.check_port(&profiles, &name, port)?;
+                return Ok(port);
+            }
+            if let Err(error) = self.check_port(&profiles, &name, configured) {
+                if existing.is_some() { return Err(error); }
+                let available = (configured.saturating_add(1)..=u16::MAX).chain(1024..configured)
+                    .find(|&port| self.check_port(&profiles, &name, port).is_ok())
+                    .context("no free mixed port")?;
+                port_override = Some(available);
+                return Ok(available);
+            }
+            Ok(configured)
+        };
+        let socket = self.control_socket(&self.socket_directory()?, &fs::read("/etc/machine-id")?, &core);
+        let (endpoint, runtime) = config::runtime(raw, existing.map(|p| &p.endpoint), false,
+            base, &socket, choose_port)?;
         let staging = tempfile::Builder::new().prefix("profile-").tempdir_in(&self.dir)?;
         let generation = directory_name(staging.path())?;
-        let new_core = if existing.is_none() {
-            Some(tempfile::Builder::new().prefix("profile-").tempdir_in(self.dir.join("core"))?)
-        } else {
-            None
-        };
-        let core = match &new_core {
-            Some(dir) => Some(directory_name(dir.path())?),
-            None => existing.and_then(|profile| profile.core.clone()),
-        };
-        let candidate = Profile { endpoint, generation, source, core };
+        let mixed_port = endpoint.mixed_port;
+        let candidate = Profile { endpoint, generation, source, core, port_override };
         config::write(&staging.path().join("source.yaml"), raw)?;
         config::write(&self.config_path(&candidate), &runtime)?;
 
-        let log = append_log(&self.dir.join("validate.log"))?;
+        let validation_log = self.dir.join("validate.log");
+        let log = append_log(&validation_log)?;
         let validated = self.command(&candidate)?.arg("-t")
             .stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log).status()
             .context("run Mihomo configuration validation")?;
-        ensure!(validated.success(), "Mihomo rejected the configuration. See {}", self.dir.join("validate.log").display());
+        ensure!(validated.success(), "Mihomo rejected the configuration. See {}", validation_log.display());
 
         let replaced = profiles.profiles.insert(name.clone(), candidate);
         if profiles.active.is_none() {
             profiles.active = Some(name.clone());
         }
-        self.commit(previous.as_ref(), &profiles)?;
+        self.commit(&name, replaced.as_ref(), &profiles)?;
         let _ = staging.keep();
         if let Some(core) = new_core {
             let _ = core.keep();
@@ -405,67 +428,87 @@ impl Service {
         if let Some(replaced) = replaced {
             remove_profile_dir(&self.dir, &replaced.generation);
         }
-        Ok(name)
+        Ok((name, mixed_port))
     }
 
-    fn commit(&self, previous: Option<&Profile>, profiles: &Profiles) -> Result<()> {
-        let next = profiles.active();
-        ensure!(next.is_some() || profiles.profiles.is_empty(), "active profile is missing");
-        let changed = previous.map(|profile| &profile.generation) != next.map(|profile| &profile.generation);
-        let running = changed && self.running_process()?.is_some();
-        if running {
-            self.stop_locked()?;
+    fn commit(&self, name: &str, previous: Option<&Profile>, profiles: &Profiles) -> Result<()> {
+        let Some(previous) = previous else {
+            return config::write_json(&self.profile_path(), profiles);
+        };
+        if self.running_process(previous)?.is_none() {
+            return config::write_json(&self.profile_path(), profiles);
         }
+        self.stop_locked(previous)?;
+        let next = profiles.profiles.get(name);
         let result = (|| {
-            if running && let Some(next) = next {
-                self.start_locked(next)?;
-            }
+            if let Some(next) = next { self.start_locked(next)?; }
             config::write_json(&self.profile_path(), profiles)
         })();
-
         if let Err(error) = result {
-            if running {
-                let rollback = self.stop_locked().and_then(|_| {
-                    self.start_locked(previous.context("previous profile is missing")?)
-                });
-                if let Err(rollback) = rollback {
-                    bail!("apply failed: {error:#}; restarting previous profile failed: {rollback:#}");
-                }
+            if let Some(next) = next { self.stop_locked(next)?; }
+            if let Err(rollback) = self.start_locked(previous) {
+                bail!("apply failed: {error:#}; restarting previous profile failed: {rollback:#}");
             }
             return Err(error);
         }
         Ok(())
     }
 
-    fn running_process(&self) -> Result<Option<File>> {
-        let Some(process): Option<Process> = optional_json(&self.process_path())? else {
+    fn running_process(&self, profile: &Profile) -> Result<Option<File>> {
+        let Some(process): Option<Process> = optional_json(&self.process_path(profile))? else {
             return Ok(None);
         };
         process.open()
     }
 
-    pub fn status(&self) -> Result<(Option<Endpoint>, bool)> {
-        let _lock = self.lock()?;
-        let endpoint = self.profile()?.map(|profile| profile.endpoint);
-        let running = self.running_process()?.is_some() && endpoint.as_ref()
-            .is_some_and(|e| Client::new(e.clone()).is_ok_and(|client| client.ready()));
-        Ok((endpoint, running))
+    pub fn status(&self, name: &str) -> Result<(Endpoint, bool)> {
+        let profiles = self.profiles()?;
+        let profile = profiles.get(name.trim())?;
+        let running = self.running_process(profile)?.is_some();
+        Ok((profile.endpoint.clone(), running))
     }
 
-    pub fn start(&self) -> Result<()> {
+    pub fn toggle(&self, name: &str) -> Result<bool> {
         let _lock = self.lock()?;
-        let profile = self.profile()?.context("import a configuration first")?;
-        if self.running_process()?.is_some() {
-            if Client::new(profile.endpoint.clone())?.ready() && !self.refresh_runtime(&profile)? {
-                return Ok(());
-            }
-            self.stop_locked()?;
-
+        let profiles = self.profiles()?;
+        let profile = profiles.get(name)?;
+        let start = self.running_process(profile)?.is_none();
+        if start {
+            self.start_locked(profile)?;
+        } else {
+            self.stop_locked(profile)?;
         }
-        self.start_locked(&profile)
+        Ok(start)
     }
 
-    fn refresh_runtime(&self, profile: &Profile) -> Result<bool> {
+    pub fn set_running(&self, name: Option<&str>, all: bool, running: bool) -> Result<()> {
+        let _lock = self.lock()?;
+        let profiles = self.profiles()?;
+        if !all {
+            let name = profiles.name(name)?;
+            return self.change_state(profiles.get(&name)?, running);
+        }
+        ensure!(!running || !profiles.profiles.is_empty(), "no saved profiles");
+        let mut failures = Vec::new();
+        for (name, profile) in &profiles.profiles {
+            if let Err(error) = self.change_state(profile, running) {
+                failures.push(format!("{name}: {error:#}"));
+            }
+        }
+        ensure!(failures.is_empty(), "{}", failures.join("\n"));
+        Ok(())
+    }
+
+    fn change_state(&self, profile: &Profile, running: bool) -> Result<()> {
+        if !running { return self.stop_locked(profile); }
+        if self.running_process(profile)?.is_some() {
+            if Client::new(profile.endpoint.clone())?.ready() { return Ok(()); }
+            self.stop_locked(profile)?;
+        }
+        self.start_locked(profile)
+    }
+
+    fn refresh_runtime(&self, profile: &Profile) -> Result<()> {
         // The copied runtime YAML can still contain the previous host's controller.
         let path = self.config_path(profile);
         let mut yaml: serde_yaml::Mapping = serde_yaml::from_slice(&config::local(&path)?)?;
@@ -479,14 +522,14 @@ impl Service {
             changed = true;
         }
         if changed { config::write(&path, serde_yaml::to_string(&yaml)?.as_bytes())?; }
-        Ok(changed)
+        Ok(())
     }
 
     fn start_locked(&self, profile: &Profile) -> Result<()> {
         self.refresh_runtime(profile)?;
         let port = profile.endpoint.mixed_port;
-        TcpListener::bind(("127.0.0.1", port)).with_context(|| format!("local port {port} is occupied"))?;
-        let log_path = self.dir.join("mihomo.log");
+        check_available(port)?;
+        let log_path = self.core_dir(profile).join("mihomo.log");
         let log = append_log(&log_path)?;
         let mut command = self.command(profile)?;
         // Detach from the invoking terminal, including when launched over SSH.
@@ -501,7 +544,7 @@ impl Service {
         let result = (|| {
             let pid = child.id();
             let start_time = process_start(pid)?.context("Mihomo exited during startup")?;
-            config::write_json(&self.process_path(), &Process { pid, start_time, boot_id: boot_id()? })?;
+            config::write_json(&self.process_path(profile), &Process { pid, start_time, boot_id: boot_id()? })?;
 
             let client = Client::new(profile.endpoint.clone())?;
             let deadline = Instant::now() + Duration::from_secs(10);
@@ -509,44 +552,54 @@ impl Service {
                 if let Some(status) = child.try_wait()? {
                     bail!("Mihomo exited with {status}");
                 }
-                if client.ready() {
+                if client.ready() && TcpStream::connect_timeout(
+                    &(Ipv4Addr::LOCALHOST, port).into(), Duration::from_millis(100),
+                ).is_ok() {
                     return Ok(());
                 }
                 thread::sleep(Duration::from_millis(100));
             }
-            bail!("timed out waiting for the Mihomo API");
+            bail!("timed out waiting for the Mihomo API and port {port}");
         })();
 
         if result.is_err() {
             let _ = child.kill();
             let _ = child.wait();
-            let _ = fs::remove_file(self.process_path());
+            let _ = fs::remove_file(self.process_path(profile));
+            let _ = fs::remove_file(&profile.endpoint.socket);
         }
         result.with_context(|| format!("Mihomo startup failed. See {}", log_path.display()))
     }
 
-    pub fn stop(&self) -> Result<()> {
-        let _lock = self.lock()?;
-        self.stop_locked()
-    }
-
-    fn stop_locked(&self) -> Result<()> {
-        if let Some(process) = self.running_process()? {
+    fn stop_locked(&self, profile: &Profile) -> Result<()> {
+        if let Some(process) = self.running_process(profile)? {
             signal(&process, libc::SIGTERM)?;
             if !wait(&process, 3000)? {
                 signal(&process, libc::SIGKILL)?;
                 ensure!(wait(&process, 3000)?, "Mihomo did not exit");
             }
         }
-        match fs::remove_file(self.process_path()) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error.into()),
-            _ => Ok(()),
+        for path in [self.process_path(profile), profile.endpoint.socket.clone()] {
+            if let Err(error) = fs::remove_file(path) && error.kind() != io::ErrorKind::NotFound {
+                return Err(error.into());
+            }
         }
+        Ok(())
     }
 }
 
+fn check_available(port: u16) -> Result<()> {
+    let _tcp = TcpListener::bind(("127.0.0.1", port)).with_context(|| format!("TCP port {port} is unavailable"))?;
+    UdpSocket::bind(("127.0.0.1", port)).with_context(|| format!("UDP port {port} is unavailable"))?;
+    Ok(())
+}
+
+fn valid_directory(name: &str) -> bool {
+    name.starts_with("profile-") && !name.contains('/')
+}
+
 fn remove_profile_dir(parent: &Path, name: &str) {
-    if name.starts_with("profile-") && !name.contains('/') {
+    if valid_directory(name) {
         let _ = fs::remove_dir_all(parent.join(name));
     }
 }

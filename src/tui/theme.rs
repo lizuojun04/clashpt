@@ -11,7 +11,7 @@ pub(crate) struct Theme {
     secondary_text: Color,
     accent: Color,
     active_tab_text: Color,
-    active_node_indicator: Color,
+    pub(crate) active_node_indicator: Color,
     active_profile_indicator: Option<Color>,
     running_indicator: Color,
     stopped_indicator: Color,
@@ -65,12 +65,8 @@ impl Theme {
         Style::new().fg(self.active_tab_text).add_modifier(Modifier::BOLD)
     }
 
-    pub(super) fn active_node_indicator(&self) -> Style {
-        Style::new().fg(self.active_node_indicator)
-    }
-
     pub(crate) fn profile_indicator(&self) -> Color {
-        self.active_profile_indicator.unwrap_or(self.running_indicator)
+        self.active_profile_indicator.unwrap_or(self.accent)
     }
 
     pub(crate) fn service_indicator(&self, running: bool) -> Color {

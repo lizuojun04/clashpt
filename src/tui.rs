@@ -122,11 +122,18 @@ impl Catalog {
     }
 }
 
+struct PortEditor {
+    name: String,
+    current: u16,
+    input: String,
+}
+
 #[derive(Default)]
 struct App {
     page: Page,
     help_offset: Option<usize>,
     delete_confirmation: Option<String>,
+    port_editor: Option<PortEditor>,
     messages: [Notice; Page::COUNT],
     catalog: Catalog,
     group: ListState,
@@ -229,13 +236,17 @@ struct SpeedTest {
 }
 
 pub(crate) enum Backend {
-    User { service: Service, client: Mutex<Option<(Endpoint, Arc<Client>)>> },
+    User { service: Service, name: Option<String>, client: Mutex<Option<(Endpoint, Arc<Client>)>> },
     System(Arc<Client>),
 }
 
 impl Backend {
-    pub(crate) fn user(service: Service) -> Self {
-        Self::User { service, client: Mutex::new(None) }
+    pub(crate) fn user(service: Service, name: Option<String>) -> Result<Self> {
+        let name = match name {
+            Some(name) => Some(service.endpoint(Some(&name))?.0),
+            None => service.list_profiles()?.into_iter().find(|p| p.active).map(|p| p.name),
+        };
+        Ok(Self::User { service, name, client: Mutex::new(None) })
     }
 
     pub(crate) fn system(client: Client) -> Self {
@@ -245,8 +256,9 @@ impl Backend {
     fn client(&self) -> Result<Arc<Client>> {
         match self {
             Self::System(client) => Ok(Arc::clone(client)),
-            Self::User { service, client } => {
-                let endpoint = service.profile()?.context("Import a configuration with clashpt profile import")?.endpoint;
+            Self::User { service, name, client } => {
+                let name = name.as_deref().context("Import a configuration with clashpt profile import")?;
+                let endpoint = service.endpoint(Some(name))?.1;
                 let mut stored = client.lock().map_err(|_| anyhow!("Mihomo client lock is unavailable"))?;
                 if let Some((current, client)) = &*stored && current == &endpoint {
                     return Ok(Arc::clone(client));
@@ -257,13 +269,6 @@ impl Backend {
             }
         }
     }
-
-    fn service(&self) -> Result<&Service> {
-        match self {
-            Self::User { service, .. } => Ok(service),
-            Self::System(_) => Err(anyhow!("Use sudo clashpt system apply to change the system profile")),
-        }
-    }
 }
 
 enum Action {
@@ -271,6 +276,8 @@ enum Action {
     ManualRefresh,
     SelectNode(String, String),
     UseProfile(String),
+    ToggleProfile(String),
+    SetPort(String, u16),
     DeleteProfile(String),
 }
 
@@ -302,21 +309,45 @@ fn request(backend: &Arc<Backend>, page: Page, action: Action, version: bool) ->
         let refreshed = matches!(action, Action::ManualRefresh);
         let data = (|| {
             if page == Page::Profiles {
-                let service = backend.service()?;
-                let changed = match action {
-                    Action::UseProfile(name) if service.activate(&name)? => Some(ProfileChange {
-                        message: format!("Active profile: {name}"),
-                        active_changed: true,
-                    }),
+                let Backend::User { service, name: selected, .. } = backend.as_ref() else {
+                    return Err(anyhow!("Use sudo clashpt system apply to change the system profile"));
+                };
+                let mut target = selected.clone();
+                let mut reset = false;
+                let message = match action {
+                    Action::UseProfile(name) => {
+                        service.endpoint(Some(&name))?;
+                        target = Some(name.clone());
+                        Some(format!("Viewing {name}"))
+                    }
+                    Action::ToggleProfile(name) => {
+                        let running = service.toggle(&name)?;
+                        reset = target.as_ref() == Some(&name);
+                        let state = if running { "Started" } else { "Stopped" };
+                        Some(format!("{state} {name}"))
+                    }
+                    Action::SetPort(name, port) => {
+                        service.set_port(&name, port)?;
+                        reset = target.as_ref() == Some(&name);
+                        Some(format!("{name} · 127.0.0.1:{port}"))
+                    }
                     Action::DeleteProfile(name) => {
-                        let result = service.delete_profile(&name)?;
-                        Some(ProfileChange {
-                            message: result.message(&name), active_changed: result.active_changed,
-                        })
+                        service.delete_profile(&name)?;
+                        Some(format!("Deleted profile {name}"))
                     }
                     _ => None,
                 };
-                return Ok(Data::Profiles(service.list_profiles()?, changed));
+                let mut profiles = service.list_profiles()?;
+                if !profiles.iter().any(|p| Some(&p.name) == target.as_ref()) {
+                    target = profiles.iter().find(|p| p.active).map(|p| p.name.clone());
+                }
+                for profile in &mut profiles {
+                    profile.active = Some(&profile.name) == target.as_ref();
+                }
+                let active_changed = reset || &target != selected;
+                let changed = message.or_else(|| active_changed.then(|| "Selection updated".into()))
+                    .map(|message| ProfileChange { message, active_changed });
+                return Ok(Data::Profiles(profiles, changed));
             }
 
             let client = backend.client()?;
@@ -364,12 +395,19 @@ impl Drop for TerminalGuard {
     }
 }
 
-fn run_app(terminal: &mut DefaultTerminal, backend: Arc<Backend>, settings: &Settings, test_concurrency: usize) -> Result<()> {
+fn run_app(terminal: &mut DefaultTerminal, mut backend: Arc<Backend>, settings: &Settings, test_concurrency: usize) -> Result<()> {
     let mut app = App {
         follow_logs: true, test_concurrency, system_mode: matches!(backend.as_ref(), Backend::System(_)),
         node_focus: true,
         ..App::default()
     };
+    if let Backend::User { service, name, .. } = backend.as_ref() {
+        app.profiles = service.list_profiles()?;
+        for profile in &mut app.profiles {
+            profile.active = Some(&profile.name) == name.as_ref();
+        }
+        app.profile_cursor.select(app.profiles.iter().position(|p| p.active));
+    }
     let mut pending: [Option<mpsc::Receiver<Reply>>; Page::COUNT] = Default::default();
     let mut due: [Option<Instant>; Page::COUNT] = Default::default();
     due[app.page.index()] = Some(Instant::now());
@@ -388,10 +426,14 @@ fn run_app(terminal: &mut DefaultTerminal, backend: Arc<Backend>, settings: &Set
                     },
                 };
                 pending[index] = None;
-                if page == Page::Profiles && changing_profiles {
+                if page == Page::Profiles {
                     changing_profiles = false;
                     if quit_after_profile_change { return Ok(()); }
-                    if matches!(&reply.data, Ok(Data::Profiles(_, Some(change))) if change.active_changed) {
+                    if let Ok(Data::Profiles(profiles, Some(change))) = &reply.data
+                        && change.active_changed
+                        && let Backend::User { service, .. } = backend.as_ref() {
+                        let name = profiles.iter().find(|p| p.active).map(|p| p.name.clone());
+                        backend = Arc::new(Backend::User { service: service.clone(), name, client: Mutex::new(None) });
                         pending = Default::default();
                         due = Default::default();
                         app.reset_runtime();
@@ -435,6 +477,33 @@ fn run_app(terminal: &mut DefaultTerminal, backend: Arc<Backend>, settings: &Set
                 }
                 if interrupt {
                     return Ok(());
+                }
+                if let Some(editor) = &mut app.port_editor {
+                    match key.code {
+                        KeyCode::Esc | KeyCode::Char('q') => {
+                            app.port_editor = None;
+                            app.messages[index] = Notice::default();
+                        }
+                        KeyCode::Backspace => { editor.input.pop(); }
+                        KeyCode::Char(c) if c.is_ascii_digit() => {
+                            if editor.input.len() < 10 { editor.input.push(c); }
+                            app.messages[index] = Notice::default();
+                        }
+                        KeyCode::Enter => {
+                            if editor.input.len() <= 5 && let Ok(port) = editor.input.parse::<u16>() && port > 0 {
+                                let name = editor.name.clone();
+                                app.port_editor = None;
+                                changing_profiles = true;
+                                app.messages[index] = format!("Setting {name} to port {port}…").into();
+                                pending[index] = Some(request(&backend, page, Action::SetPort(name, port), false));
+                            } else {
+                                app.messages[index] = Notice::warning("Enter a port from 1 to 65535");
+                            }
+                        }
+                        _ => continue,
+                    }
+                    redraw = true;
+                    continue;
                 }
                 if app.delete_confirmation.is_some() {
                     match key.code {
@@ -521,22 +590,30 @@ fn run_app(terminal: &mut DefaultTerminal, backend: Arc<Backend>, settings: &Set
                             app.messages[index] = Notice::warning("Choose a strategy group to switch nodes");
                         }
                     }
-                    KeyCode::Delete | KeyCode::Char('x') if page == Page::Profiles
-                        && pending[index].is_none() && pending[Page::Proxies.index()].is_none() =>
+                    KeyCode::Delete | KeyCode::Char('x' | 's' | 'p') | KeyCode::Enter
+                        if page == Page::Profiles && pending[index].is_none()
+                            && pending[Page::Proxies.index()].is_none() && key.kind == KeyEventKind::Press =>
                     {
-                        app.delete_confirmation = app.profile_cursor.selected()
-                            .and_then(|i| app.profiles.get(i)).map(|profile| profile.name.clone());
-                    }
-                    KeyCode::Enter if page == Page::Profiles && pending[index].is_none()
-                        && pending[Page::Proxies.index()].is_none() =>
-                    {
-                        if let Some(profile) = app.profile_cursor.selected().and_then(|i| app.profiles.get(i)) {
-                            if !profile.active {
-                                let name = profile.name.clone();
-                                app.testing = None;
+                        let Some(profile) = app.profile_cursor.selected().and_then(|i| app.profiles.get(i)) else { continue };
+                        let name = profile.name.clone();
+                        match key.code {
+                            KeyCode::Delete | KeyCode::Char('x') => app.delete_confirmation = Some(name),
+                            KeyCode::Char('p') => {
+                                app.messages[index] = Notice::default();
+                                app.port_editor = Some(PortEditor {
+                                    name, current: profile.mixed_port, input: String::new(),
+                                });
+                            }
+                            _ => {
+                                let action = if key.code == KeyCode::Enter {
+                                    if profile.active { continue; }
+                                    Action::UseProfile(name)
+                                } else {
+                                    Action::ToggleProfile(name)
+                                };
                                 changing_profiles = true;
-                                app.messages[index] = format!("Switching to {name}…").into();
-                                pending[index] = Some(request(&backend, page, Action::UseProfile(name), false));
+                                app.messages[index] = "Applying…".into();
+                                pending[index] = Some(request(&backend, page, action, false));
                             }
                         }
                     }
